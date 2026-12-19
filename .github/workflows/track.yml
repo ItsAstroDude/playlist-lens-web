@@ -12,7 +12,7 @@ on:
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - name: Poll tracker
         env:
@@ -22,9 +22,18 @@ jobs:
           if [ -z "$TRACKER_URL" ] || [ -z "$CRON_SECRET" ]; then
             echo "TRACKER_URL / CRON_SECRET secrets not set — skipping."; exit 0
           fi
-          # Free-tier cold start can take ~60s; retry once.
-          for i in 1 2; do
-            if curl -fsS --max-time 150 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$TRACKER_URL/api/tracking/poll"; then exit 0; fi
-            sleep 20
+          # Render's free tier answers 429 or 503 at once while it wakes a sleeping
+          # service, and a cold start can take ~60s. Back off and keep trying, so a slow
+          # wake isn't a red run. A wrong secret (403) never fixes itself: fail at once.
+          for wait in 30 60 90 0; do
+            code=$(curl -sS -o body.json -w '%{http_code}' --max-time 120 -X POST \
+                     -H "X-Cron-Secret: $CRON_SECRET" "$TRACKER_URL/api/tracking/poll") || code=000
+            echo "HTTP $code: $(head -c 300 body.json 2>/dev/null)"
+            case "$code" in
+              2??) exit 0 ;;
+              401|403|404) echo "::error::Poll refused ($code): check TRACKER_URL / CRON_SECRET."; exit 1 ;;
+            esac
+            [ "$wait" -gt 0 ] && { echo "Retrying in ${wait}s…"; sleep "$wait"; }
           done
+          echo "::error::Tracker still failing after 4 tries (last HTTP $code)."
           exit 1
